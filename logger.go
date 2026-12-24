@@ -1,249 +1,272 @@
+// Package jlog provides simple leveled logging.
+//
+// Вывод выбирается автоматически: если процесс запущен под systemd
+// (заданы INVOCATION_ID или JOURNAL_STREAM) либо установлена переменная
+// JLOGSD, логи пишутся в syslog; иначе — в stdout с временной меткой.
+// Минимальный уровень задаётся JLOG_LEVEL (debug, info, notice, warning,
+// error, crit, alert, emerg); по умолчанию debug.
 package jlog
 
 import (
-	"bytes"
 	"fmt"
-	"log"
-	"log/syslog"
+	"io"
 	"os"
-	"path"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 )
 
-// export JLOGSD=1
-var jLogSD = false
+type level int32
+
+// Порядок совпадает с syslog.LOG_EMERG..syslog.LOG_DEBUG: меньше — важнее.
+const (
+	levelEmerg level = iota
+	levelAlert
+	levelCrit
+	levelError
+	levelWarning
+	levelNotice
+	levelInfo
+	levelDebug
+)
+
+const levelCount = int(levelDebug) + 1
+
+var levelPrefix = [levelCount]string{
+	levelEmerg:   "EMR: ",
+	levelAlert:   "ALR: ",
+	levelCrit:    "CRT: ",
+	levelError:   "ERR: ",
+	levelWarning: "WRN: ",
+	levelNotice:  "NTC: ",
+	levelInfo:    "INF: ",
+	levelDebug:   "DBG: ",
+}
+
+const timeLayout = "2006-01-02T15:04:05.000Z07:00"
+
+type sink interface {
+	write(lvl level, line []byte)
+	timestamp() bool
+	close() error
+}
+
+type consoleSink struct {
+	w io.Writer
+}
+
+func (s *consoleSink) write(_ level, line []byte) {
+	_, _ = s.w.Write(line)
+}
+
+func (*consoleSink) timestamp() bool { return true }
+func (*consoleSink) close() error    { return nil }
 
 var (
-	emergLog   *log.Logger
-	alertLog   *log.Logger
-	critLog    *log.Logger
-	errLog     *log.Logger
-	warningLog *log.Logger
-	noticeLog  *log.Logger
-	infoLog    *log.Logger
-	debugLog   *log.Logger
+	sinkMu sync.RWMutex
+	out    sink = &consoleSink{w: os.Stdout}
+
+	// Пишем строками целиком: без этого вывод из горутин может перемешаться.
+	writeMu sync.Mutex
+
+	minLevel atomic.Int32
+
+	bufPool = sync.Pool{
+		New: func() any {
+			b := make([]byte, 0, 256)
+			return &b
+		},
+	}
 )
 
-func write(lg *log.Logger, args ...any) {
-	var buf bytes.Buffer
-	defer buf.Reset()
-
-	_, fl, line, _ := runtime.Caller(2)
-	fmt.Fprintf(&buf, "%s:%s:%d: ", path.Base(path.Dir(fl)), path.Base(fl), line)
-	fmt.Fprintln(&buf, args...)
-	lg.Printf("%s", buf.Bytes())
-
-}
-
-// Fatal -
-func Fatal(a ...any) {
-	write(emergLog, a...)
-	os.Exit(1)
-}
-
-// Fatalf -
-func Fatalf(format string, a ...any) {
-	write(emergLog, fmt.Sprintf(format, a...))
-	os.Exit(1)
-}
-
-// Emerg -
-func Emerg(a ...any) {
-	write(emergLog, a...)
-}
-
-// Emergf -
-func Emergf(format string, a ...any) {
-	write(emergLog, fmt.Sprintf(format, a...))
-}
-
-// Alert -
-func Alert(a ...any) {
-	write(alertLog, a...)
-}
-
-// Alertf -
-func Alertf(format string, a ...any) {
-	write(alertLog, fmt.Sprintf(format, a...))
-}
-
-// Crit -
-func Crit(a ...any) {
-	write(critLog, a...)
-}
-
-// Critf -
-func Critf(format string, a ...any) {
-	write(critLog, fmt.Sprintf(format, a...))
-}
-
-// Error -
-func Error(a ...any) {
-	write(errLog, a...)
-}
-
-// Errorf -
-func Errorf(format string, a ...any) {
-	write(errLog, fmt.Sprintf(format, a...))
-}
-
-// Warning -
-func Warning(a ...any) {
-	write(warningLog, a...)
-}
-
-// Warningf -
-func Warningf(format string, a ...any) {
-	write(warningLog, fmt.Sprintf(format, a...))
-}
-
-// Notice -
-func Notice(a ...any) {
-	write(noticeLog, a...)
-}
-
-// Noticef -
-func Noticef(format string, a ...any) {
-	write(noticeLog, fmt.Sprintf(format, a...))
-}
-
-// Info -
-func Info(a ...any) {
-	write(infoLog, a...)
-}
-
-// Infof -
-func Infof(format string, a ...any) {
-	write(infoLog, fmt.Sprintf(format, a...))
-}
-
-// Debug -
-func Debug(a ...any) {
-	write(debugLog, a...)
-}
-
-// Debugf -
-func Debugf(format string, a ...any) {
-	write(debugLog, fmt.Sprintf(format, a...))
-}
-
-// Recover -
-func Recover(f func()) {
-	defer func() {
-		if r := recover(); r != nil {
-			Critf("%v\n%s", r, debug.Stack())
+func init() {
+	lvl := levelDebug
+	if v := strings.TrimSpace(os.Getenv("JLOG_LEVEL")); v != "" {
+		parsed, ok := parseLevel(v)
+		if !ok {
+			fmt.Fprintf(os.Stderr, "jlog: unknown JLOG_LEVEL %q, using debug\n", v)
 		}
+		lvl = parsed
+	}
+	minLevel.Store(int32(lvl))
+
+	if syslogRequested() {
+		s, err := openSyslog()
+		if err == nil {
+			setSink(s)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "jlog: syslog unavailable: %v; using stdout\n", err)
+	}
+
+	setSink(&consoleSink{w: os.Stdout})
+}
+
+func parseLevel(s string) (level, bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "emerg", "emergency", "fatal":
+		return levelEmerg, true
+	case "alert":
+		return levelAlert, true
+	case "crit", "critical":
+		return levelCrit, true
+	case "err", "error":
+		return levelError, true
+	case "warn", "warning":
+		return levelWarning, true
+	case "notice":
+		return levelNotice, true
+	case "info":
+		return levelInfo, true
+	case "debug":
+		return levelDebug, true
+	default:
+		return levelDebug, false
+	}
+}
+
+func syslogRequested() bool {
+	if os.Getenv("JLOGSD") != "" {
+		return true
+	}
+	return os.Getenv("INVOCATION_ID") != "" || os.Getenv("JOURNAL_STREAM") != ""
+}
+
+func setSink(s sink) {
+	sinkMu.Lock()
+	out = s
+	sinkMu.Unlock()
+}
+
+func getSink() sink {
+	sinkMu.RLock()
+	s := out
+	sinkMu.RUnlock()
+	return s
+}
+
+func enabled(lvl level) bool {
+	return lvl <= level(minLevel.Load())
+}
+
+// acquireLine берёт буфер из пула и пишет в него заголовок; finish возвращает
+// буфер в пул. Вызывающий дописывает сообщение между ними.
+func acquireLine(lvl level, file string, line int, ok bool) (*[]byte, sink) {
+	s := getSink()
+	p := bufPool.Get().(*[]byte)
+	b := (*p)[:0]
+	if s.timestamp() {
+		b = time.Now().AppendFormat(b, timeLayout)
+		b = append(b, ' ')
+	}
+	b = append(b, levelPrefix[lvl]...)
+	b = appendCaller(b, file, line, ok)
+	*p = b
+	return p, s
+}
+
+func finish(lvl level, p *[]byte, s sink) {
+	b := *p
+	if len(b) == 0 || b[len(b)-1] != '\n' {
+		b = append(b, '\n')
+	}
+	writeMu.Lock()
+	s.write(lvl, b)
+	writeMu.Unlock()
+	*p = b
+	bufPool.Put(p)
+}
+
+func appendCaller(b []byte, file string, line int, ok bool) []byte {
+	if !ok || file == "" {
+		return b
+	}
+	sep := string(filepath.Separator)
+	if dir := filepath.Base(filepath.Dir(file)); dir != "." && dir != sep {
+		b = append(b, dir...)
+		b = append(b, '/')
+	}
+	b = append(b, filepath.Base(file)...)
+	b = append(b, ':')
+	b = strconv.AppendInt(b, int64(line), 10)
+	b = append(b, ':', ' ')
+	return b
+}
+
+func writeArgs(lvl level, args ...any) {
+	if !enabled(lvl) {
+		return
+	}
+	_, file, line, ok := runtime.Caller(2)
+	p, s := acquireLine(lvl, file, line, ok)
+	*p = fmt.Appendln(*p, args...)
+	finish(lvl, p, s)
+}
+
+func writeFormat(lvl level, format string, args ...any) {
+	if !enabled(lvl) {
+		return
+	}
+	_, file, line, ok := runtime.Caller(2)
+	p, s := acquireLine(lvl, file, line, ok)
+	*p = fmt.Appendf(*p, format, args...)
+	finish(lvl, p, s)
+}
+
+// Fatal пишет сообщение на уровне Emerg и завершает процесс с кодом 1.
+func Fatal(a ...any) {
+	writeArgs(levelEmerg, a...)
+	os.Exit(1)
+}
+
+// Fatalf пишет отформатированное сообщение на уровне Emerg и завершает процесс с кодом 1.
+func Fatalf(format string, a ...any) {
+	writeFormat(levelEmerg, format, a...)
+	os.Exit(1)
+}
+
+func Emerg(a ...any)                   { writeArgs(levelEmerg, a...) }
+func Emergf(format string, a ...any)   { writeFormat(levelEmerg, format, a...) }
+func Alert(a ...any)                   { writeArgs(levelAlert, a...) }
+func Alertf(format string, a ...any)   { writeFormat(levelAlert, format, a...) }
+func Crit(a ...any)                    { writeArgs(levelCrit, a...) }
+func Critf(format string, a ...any)    { writeFormat(levelCrit, format, a...) }
+func Error(a ...any)                   { writeArgs(levelError, a...) }
+func Errorf(format string, a ...any)   { writeFormat(levelError, format, a...) }
+func Warning(a ...any)                 { writeArgs(levelWarning, a...) }
+func Warningf(format string, a ...any) { writeFormat(levelWarning, format, a...) }
+func Notice(a ...any)                  { writeArgs(levelNotice, a...) }
+func Noticef(format string, a ...any)  { writeFormat(levelNotice, format, a...) }
+func Info(a ...any)                    { writeArgs(levelInfo, a...) }
+func Infof(format string, a ...any)    { writeFormat(levelInfo, format, a...) }
+func Debug(a ...any)                   { writeArgs(levelDebug, a...) }
+func Debugf(format string, a ...any)   { writeFormat(levelDebug, format, a...) }
+
+// Recover вызывает f, перехватывает панику и пишет её со стеком на уровне Crit.
+func Recover(f func()) {
+	_, file, line, ok := runtime.Caller(1)
+	defer func() {
+		r := recover()
+		if r == nil || !enabled(levelCrit) {
+			return
+		}
+		p, s := acquireLine(levelCrit, file, line, ok)
+		*p = fmt.Appendf(*p, "%v\n%s", r, debug.Stack())
+		finish(levelCrit, p, s)
 	}()
 	f()
 }
 
-func EmergLogger() *log.Logger {
-	return emergLog
-}
-
-func AlertLogger() *log.Logger {
-	return alertLog
-}
-
-func CritLogger() *log.Logger {
-	return critLog
-}
-
-func ErrLogger() *log.Logger {
-	return errLog
-}
-
-func WarningLogger() *log.Logger {
-	return warningLog
-}
-
-func NoticeLogger() *log.Logger {
-	return noticeLog
-}
-
-func InfoLogger() *log.Logger {
-	return infoLog
-}
-
-func DebugLogger() *log.Logger {
-	return debugLog
-}
-
-func init() {
-	jLogSD = os.Getenv("JLOGSD") != ""
-	var err error
-	if jLogSD {
-		emergLog, err = syslog.NewLogger(syslog.LOG_EMERG, 0)
-		if err != nil {
-			fmt.Println(err)
-		}
-
-		alertLog, err = syslog.NewLogger(syslog.LOG_ALERT, 0)
-		if err != nil {
-			fmt.Println(err)
-		}
-
-		critLog, err = syslog.NewLogger(syslog.LOG_CRIT, 0)
-		if err != nil {
-			fmt.Println(err)
-		}
-
-		errLog, err = syslog.NewLogger(syslog.LOG_ERR, 0)
-		if err != nil {
-			fmt.Println(err)
-		}
-
-		warningLog, err = syslog.NewLogger(syslog.LOG_WARNING, 0)
-		if err != nil {
-			fmt.Println(err)
-		}
-
-		noticeLog, err = syslog.NewLogger(syslog.LOG_NOTICE, 0)
-		if err != nil {
-			fmt.Println(err)
-		}
-
-		infoLog, err = syslog.NewLogger(syslog.LOG_INFO, 0)
-		if err != nil {
-			fmt.Println(err)
-		}
-
-		debugLog, err = syslog.NewLogger(syslog.LOG_DEBUG, 0)
-		if err != nil {
-			fmt.Println(err)
-		}
-	}
-
-	if emergLog == nil {
-		emergLog = log.New(os.Stderr, "EMR: ", 0)
-	}
-
-	if alertLog == nil {
-		alertLog = log.New(os.Stdout, "ALR: ", 0)
-	}
-
-	if critLog == nil {
-		critLog = log.New(os.Stderr, "CRT: ", 0)
-	}
-
-	if errLog == nil {
-		errLog = log.New(os.Stderr, "ERR: ", 0)
-	}
-
-	if warningLog == nil {
-		warningLog = log.New(os.Stderr, "WRN: ", 0)
-	}
-
-	if noticeLog == nil {
-		noticeLog = log.New(os.Stdout, "NTC: ", 0)
-	}
-
-	if infoLog == nil {
-		infoLog = log.New(os.Stdout, "INF: ", 0)
-	}
-
-	if debugLog == nil {
-		debugLog = log.New(os.Stdout, "DBG: ", 0)
-	}
+// Close закрывает текущее соединение с syslog; при следующей записи syslog
+// переподключится. Для stdout-режима ничего не делает.
+func Close() error {
+	s := getSink()
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	return s.close()
 }
